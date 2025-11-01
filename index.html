@@ -1,0 +1,891 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gemini Note-Taking Prototype</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom font for modern look */
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f3f4f6;
+        }
+
+        /* Container for the note-taking canvas, simulating a fixed paper size in a scrollable view */
+        .note-container {
+            display: flex;
+            justify-content: center;
+            padding: 30px 10px;
+            min-height: 100vh;
+        }
+
+        /* Paper styles (A4/Letter ratio) */
+        .paper-sheet {
+            position: relative;
+            width: 8.5in; /* Standard paper width */
+            max-width: 100%;
+            height: 11in; /* Standard paper height */
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+            border-radius: 8px;
+            overflow: hidden;
+        }
+
+        /* Canvas MUST fill the paper sheet completely */
+        #noteCanvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            cursor: crosshair;
+            z-index: 10;
+        }
+
+        /* Drawing Grid Overlay (Dotted Paper) */
+        .grid-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none; /* Allows clicks to pass through to the canvas */
+            background-size: 20px 20px; /* 20px grid size */
+            z-index: 5;
+        }
+        
+        /* Temporary input for Text Tool */
+        #textInput {
+            position: absolute;
+            z-index: 15;
+            padding: 4px 8px;
+            border: 2px solid #3b82f6;
+            background-color: white;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+            border-radius: 4px;
+            min-width: 150px;
+            font-size: 16px;
+            line-height: 1.5;
+        }
+
+        /* Modal styling */
+        .modal {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background-color: rgba(0, 0, 0, 0.5);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 50;
+        }
+        .modal-content {
+            background-color: white;
+            padding: 24px;
+            border-radius: 8px;
+            max-width: 90%;
+            max-height: 80vh;
+            overflow-y: auto;
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.2);
+        }
+        
+        /* Style for the toolbar buttons */
+        .tool-button {
+            transition: all 0.2s;
+        }
+        .tool-button:hover:not(.active) {
+            transform: scale(1.05);
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.1);
+        }
+        .tool-button.active {
+            box-shadow: 0 0 0 3px #3b82f6;
+            transform: scale(1.1);
+        }
+
+        /* Responsive toolbar for mobile vs desktop */
+        .toolbar {
+            /* Mobile: Row (Default) */
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 10px;
+            padding: 10px;
+            width: 100%;
+            position: fixed;
+            bottom: 0;
+            background-color: rgba(255, 255, 255, 0.95);
+            backdrop-filter: blur(5px);
+            border-top: 1px solid #e5e7eb;
+            z-index: 40;
+        }
+
+        @media (min-width: 768px) {
+            .toolbar {
+                /* Desktop: Column */
+                position: fixed;
+                top: 50%;
+                left: 10px;
+                transform: translateY(-50%);
+                flex-direction: column;
+                gap: 16px;
+                width: auto;
+                padding: 16px;
+                border: 1px solid #e5e7eb;
+                border-radius: 12px;
+                box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+            }
+        }
+    </style>
+    <!-- Load Firebase and Tone.js -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // Tone.js for sound effects (removed as stickers are removed, but keeping import structure if needed later)
+        // import * as Tone from "https://cdn.jsdelivr.net/npm/tone@14.9.44/build/Tone.js"; 
+
+        // --- GLOBAL CONFIGS & SETUP ---
+        // Firestore path helpers
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        let db, auth;
+        let userId = 'loading'; // Will be set after auth
+        let isAuthReady = false;
+
+        // Canvas and Drawing State
+        const canvas = document.getElementById('noteCanvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const paperSheet = document.getElementById('paperSheet');
+        const gridOverlay = document.getElementById('gridOverlay');
+        const textInput = document.getElementById('textInput');
+        
+        let isDrawing = false;
+        let currentTool = 'pen'; // 'pen', 'highlighter', 'eraser', 'text'
+        let currentColor = '#000000';
+        let currentLineWidth = 5;
+        let currentLineCap = 'round';
+        let currentCompositeOperation = 'source-over';
+        let currentFont = '16px Inter, sans-serif';
+
+        // All document content: strokes, text, stickers
+        let elements = []; // Array of {type: 'stroke', data: {}} or {type: 'text', data: {}}
+
+        // Paper Color Mapping
+        const paperColors = {
+            'white': { bg: '#ffffff', grid: '#e5e7eb' },
+            'rose': { bg: '#fff0f3', grid: '#fcc7d2' },
+            'skyblue': { bg: '#f0f3ff', grid: '#c7d2fc' },
+            'mellowyellow': { bg: '#fffff0', grid: '#e5e5c7' },
+        };
+        let currentPaperColor = 'white';
+
+        // --- FIREBASE INITIALIZATION & AUTH ---
+
+        const initFirebase = async () => {
+            if (!firebaseConfig) {
+                console.error("Firebase config is missing.");
+                return;
+            }
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                setLogLevel('debug'); // Enable detailed Firestore logs
+
+                // Sign in using the custom token or anonymously
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        isAuthReady = true;
+                        console.log("Auth ready. User ID:", userId);
+                        // Start listening for data once auth is ready
+                        listenForNoteChanges();
+                    } else {
+                        // This case handles anonymous sign-in failure, fallback to a UUID
+                        userId = crypto.randomUUID();
+                        isAuthReady = true;
+                        console.warn("Signed in anonymously. Using generated ID:", userId);
+                        // Start listening for data (it might be empty)
+                        listenForNoteChanges();
+                    }
+                });
+            } catch (error) {
+                console.error("Error initializing Firebase or signing in:", error);
+            }
+        };
+        
+        // --- DRAWING & RENDERING LOGIC ---
+
+        const redrawCanvas = () => {
+            // Clear the canvas fully
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Redraw all stored elements
+            elements.forEach(element => {
+                if (element.type === 'stroke') {
+                    // Restore drawing settings
+                    ctx.strokeStyle = element.data.color;
+                    ctx.lineWidth = element.data.width;
+                    ctx.lineCap = element.data.cap;
+                    ctx.globalCompositeOperation = element.data.composite;
+
+                    // Draw the stroke
+                    ctx.beginPath();
+                    for (let i = 0; i < element.data.points.length; i++) {
+                        const point = element.data.points[i];
+                        if (i === 0) {
+                            ctx.moveTo(point.x, point.y);
+                        } else {
+                            ctx.lineTo(point.x, point.y);
+                        }
+                    }
+                    ctx.stroke();
+
+                } else if (element.type === 'text') {
+                    // Draw text settings
+                    ctx.fillStyle = element.data.color;
+                    ctx.font = element.data.font;
+                    ctx.globalCompositeOperation = 'source-over'; // Text is always drawn normally
+                    ctx.textAlign = 'left';
+                    ctx.textBaseline = 'top';
+
+                    // Draw the text (handling multi-line)
+                    const lines = element.data.content.split('\n');
+                    let yOffset = element.data.y;
+                    const lineHeight = parseInt(element.data.font.match(/\d+/)[0], 10) * 1.5; // Simple line height estimate
+                    
+                    lines.forEach(line => {
+                        ctx.fillText(line, element.data.x, yOffset);
+                        yOffset += lineHeight;
+                    });
+                }
+            });
+            // Reset to current drawing tool settings for the next stroke
+            ctx.strokeStyle = currentColor;
+            ctx.lineWidth = currentLineWidth;
+            ctx.lineCap = currentLineCap;
+            ctx.globalCompositeOperation = currentCompositeOperation;
+        };
+
+        const setupCanvasEvents = () => {
+            let currentStroke = null;
+            let lastPosition = null;
+
+            const getMousePos = (e) => {
+                const rect = canvas.getBoundingClientRect();
+                const scaleX = canvas.width / rect.width;
+                const scaleY = canvas.height / rect.height;
+                
+                const clientX = e.clientX || (e.touches && e.touches[0].clientX);
+                const clientY = e.clientY || (e.touches && e.touches[0].clientY);
+
+                return {
+                    x: (clientX - rect.left) * scaleX,
+                    y: (clientY - rect.top) * scaleY
+                };
+            };
+
+            const startDrawing = (e) => {
+                const pos = getMousePos(e);
+                if (currentTool === 'pen' || currentTool === 'highlighter' || currentTool === 'eraser') {
+                    e.preventDefault();
+                    isDrawing = true;
+                    lastPosition = pos;
+
+                    currentStroke = {
+                        type: 'stroke',
+                        data: {
+                            color: currentColor,
+                            width: currentLineWidth,
+                            cap: currentLineCap,
+                            composite: currentCompositeOperation,
+                            points: [pos]
+                        }
+                    };
+                    
+                    ctx.beginPath();
+                    ctx.moveTo(pos.x, pos.y);
+                }
+            };
+
+            const draw = (e) => {
+                if (!isDrawing) return;
+                const pos = getMousePos(e);
+
+                if (currentTool === 'pen' || currentTool === 'highlighter' || currentTool === 'eraser') {
+                    e.preventDefault();
+                    ctx.lineTo(pos.x, pos.y);
+                    ctx.stroke();
+                    currentStroke.data.points.push(pos);
+                } else if (currentTool === 'text') {
+                    // Do nothing while dragging if it's the text tool
+                }
+
+                lastPosition = pos;
+            };
+
+            const stopDrawing = () => {
+                if (isDrawing && currentStroke) {
+                    elements.push(currentStroke);
+                }
+                isDrawing = false;
+                currentStroke = null;
+            };
+            
+            // --- Text Tool Handlers ---
+
+            const handleCanvasClick = (e) => {
+                if (currentTool !== 'text') return;
+                
+                const pos = getMousePos(e);
+                
+                // Set the position of the input box (using CSS pixels for display)
+                const rect = canvas.getBoundingClientRect();
+                const textInputX = e.clientX - rect.left;
+                const textInputY = e.clientY - rect.top;
+
+                textInput.style.left = `${textInputX}px`;
+                textInput.style.top = `${textInputY}px`;
+                textInput.style.display = 'block';
+                textInput.value = '';
+                textInput.focus();
+                
+                // Store canvas coordinates for final placement
+                textInput.dataset.x = pos.x;
+                textInput.dataset.y = pos.y;
+            };
+
+            const finalizeText = () => {
+                if (textInput.value.trim() !== '') {
+                    const newTextElement = {
+                        type: 'text',
+                        data: {
+                            x: parseFloat(textInput.dataset.x),
+                            y: parseFloat(textInput.dataset.y),
+                            content: textInput.value.trim(),
+                            color: currentColor,
+                            font: currentFont
+                        }
+                    };
+                    elements.push(newTextElement);
+                    redrawCanvas();
+                }
+                textInput.style.display = 'none';
+                textInput.value = '';
+                delete textInput.dataset.x;
+                delete textInput.dataset.y;
+            };
+
+            textInput.addEventListener('blur', finalizeText);
+            textInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !e.shiftKey) { // Shift+Enter allows new line
+                    e.preventDefault();
+                    finalizeText();
+                }
+            });
+            document.getElementById('draftButton').addEventListener('click', (e) => {
+                 if (textInput.style.display === 'block') {
+                    e.stopPropagation(); // Prevent the button from being part of the 'blur' finalization
+                    quickDraft(textInput.value);
+                 }
+            });
+
+
+            // Touch and Mouse Event Mapping
+            canvas.addEventListener('mousedown', startDrawing);
+            canvas.addEventListener('mousemove', draw);
+            canvas.addEventListener('mouseup', stopDrawing);
+            canvas.addEventListener('mouseleave', stopDrawing);
+
+            canvas.addEventListener('touchstart', startDrawing);
+            canvas.addEventListener('touchmove', draw);
+            canvas.addEventListener('touchend', stopDrawing);
+
+            // Handle Text Tool clicks
+            canvas.addEventListener('click', handleCanvasClick);
+        };
+
+        const resizeCanvas = () => {
+            // Match canvas size to its parent 'paper-sheet' (which is CSS scaled)
+            const rect = paperSheet.getBoundingClientRect();
+            // Set canvas size for drawing resolution (high DPI for clarity)
+            canvas.width = rect.width * 2;
+            canvas.height = rect.height * 2;
+            // Scale context back down so drawings render correctly
+            ctx.scale(2, 2);
+            
+            // Re-apply current drawing settings
+            ctx.strokeStyle = currentColor;
+            ctx.lineWidth = currentLineWidth;
+            ctx.lineCap = currentLineCap;
+            ctx.globalCompositeOperation = currentCompositeOperation;
+            
+            redrawCanvas();
+        };
+
+        // --- FIREBASE DATA MANAGEMENT ---
+
+        const getNoteDocRef = () => {
+             // Storage path: /artifacts/{appId}/users/{userId}/notes/main_note
+            return doc(db, 'artifacts', appId, 'users', userId, 'notes', 'main_note');
+        };
+
+        const saveNote = async () => {
+            if (!isAuthReady) {
+                showModal('Error', 'Authentication is not ready. Please wait a moment and try again.');
+                return;
+            }
+            try {
+                // Prepare data for saving
+                const noteData = {
+                    elements: JSON.stringify(elements), // Stringify complex array for safe storage
+                    paperColor: currentPaperColor,
+                    lastSaved: new Date()
+                };
+                
+                // Use setDoc to overwrite or create the document
+                await setDoc(getNoteDocRef(), noteData);
+                console.log("Note saved successfully!");
+                showModal('Success', 'Your note has been successfully saved to the cloud!');
+
+            } catch (error) {
+                console.error("Error saving document:", error);
+                showModal('Error', `Failed to save note: ${error.message}`);
+            }
+        };
+
+        const listenForNoteChanges = () => {
+            if (!db || !userId || userId === 'loading') { return; } // Wait for auth
+
+            const docRef = getNoteDocRef();
+
+            onSnapshot(docRef, (doc) => {
+                if (doc.exists()) {
+                    const data = doc.data();
+                    console.log("Note data loaded from cloud.");
+
+                    // 1. Load Elements
+                    try {
+                        elements = JSON.parse(data.elements || '[]');
+                    } catch (e) {
+                        console.error("Error parsing elements data:", e);
+                        elements = [];
+                    }
+                    
+                    // 2. Load Paper Color
+                    if (data.paperColor && paperColors[data.paperColor]) {
+                        setPaperColor(data.paperColor);
+                    } else {
+                        setPaperColor('white');
+                    }
+                    
+                    // 3. Redraw
+                    redrawCanvas();
+
+                } else {
+                    console.log("No note found. Starting fresh.");
+                    elements = [];
+                    redrawCanvas();
+                    setPaperColor('white');
+                }
+            }, (error) => {
+                console.error("Error listening to note changes:", error);
+                // Anonymous users might hit security rules errors if not properly configured.
+                // For this prototype, we just log the error.
+            });
+        };
+
+        // --- TOOLBAR & UI HANDLING ---
+
+        const setTool = (tool) => {
+            // Deactivate any existing text input session
+            if (currentTool === 'text') { finalizeText(); }
+            
+            currentTool = tool;
+            
+            // Reset drawing parameters for the selected tool
+            if (tool === 'pen' || tool === 'highlighter') {
+                currentColor = tool === 'highlighter' ? 'rgba(255, 255, 0, 0.4)' : document.getElementById('currentColor').dataset.hex || '#000000';
+                currentLineWidth = tool === 'highlighter' ? 25 : 5;
+                currentLineCap = 'round';
+                currentCompositeOperation = tool === 'highlighter' ? 'multiply' : 'source-over';
+                canvas.style.cursor = 'crosshair';
+            } else if (tool === 'eraser') {
+                currentColor = '#000000'; // Color doesn't matter for eraser
+                currentLineWidth = 25;
+                currentLineCap = 'round';
+                currentCompositeOperation = 'destination-out';
+                canvas.style.cursor = 'grab';
+            } else if (tool === 'text') {
+                currentColor = document.getElementById('currentColor').dataset.hex || '#000000';
+                currentLineWidth = 1; // Not used, but reset to avoid issues
+                currentLineCap = 'butt';
+                currentCompositeOperation = 'source-over';
+                canvas.style.cursor = 'text';
+            }
+            
+            // Apply current tool settings to context
+            ctx.strokeStyle = currentColor;
+            ctx.lineWidth = currentLineWidth;
+            ctx.lineCap = currentLineCap;
+            ctx.globalCompositeOperation = currentCompositeOperation;
+
+            // Update UI active state
+            document.querySelectorAll('.tool-button').forEach(btn => btn.classList.remove('active'));
+            document.getElementById(`${tool}Tool`).classList.add('active');
+        };
+
+        const setColor = (hex) => {
+            currentColor = hex;
+            currentFont = `16px Inter, sans-serif`; // Reset font size when changing color
+
+            // If the pen tool is active, update the context immediately
+            if (currentTool === 'pen') {
+                ctx.strokeStyle = currentColor;
+            }
+            // Update the display for the current color
+            const currentColorDisplay = document.getElementById('currentColor');
+            currentColorDisplay.style.backgroundColor = hex;
+            currentColorDisplay.dataset.hex = hex;
+        };
+
+        const setPaperColor = (colorKey) => {
+            const colors = paperColors[colorKey];
+            if (colors) {
+                paperSheet.style.backgroundColor = colors.bg;
+                gridOverlay.style.backgroundImage = `radial-gradient(${colors.grid} 1px, transparent 1px)`;
+                gridOverlay.style.backgroundPosition = '0 0'; // Reset position
+                currentPaperColor = colorKey;
+
+                // Update UI active state
+                document.querySelectorAll('.paper-button').forEach(btn => {
+                    btn.classList.remove('ring-4', 'ring-blue-500', 'ring-offset-2');
+                });
+                document.getElementById(`${colorKey}Paper`).classList.add('ring-4', 'ring-blue-500', 'ring-offset-2');
+            }
+        };
+        
+        const clearCanvas = () => {
+            showModal(
+                'Confirm Clear',
+                'Are you sure you want to clear the entire note? This action cannot be undone unless you reload your last saved version.',
+                'Confirm',
+                () => {
+                    elements = [];
+                    redrawCanvas();
+                    // Optionally save empty state: saveNote();
+                }
+            );
+        };
+
+        const setupToolbarEvents = () => {
+            const toolbar = document.getElementById('toolbar');
+            
+            // Event Delegation for tool selection (fast and efficient for many tools)
+            toolbar.addEventListener('click', (e) => {
+                const button = e.target.closest('.tool-button:not(.action-button):not(.paper-button)');
+                if (button) {
+                    const tool = button.dataset.tool;
+                    if (tool) {
+                        setTool(tool);
+                    } else if (button.dataset.color) {
+                        setColor(button.dataset.color);
+                        // Automatically switch to pen tool when a color is selected
+                        setTool('pen'); 
+                    }
+                }
+                const paperButton = e.target.closest('.paper-button');
+                if (paperButton) {
+                    setPaperColor(paperButton.dataset.paper);
+                }
+            });
+            
+            // Direct Event Binding for action buttons (fixes ReferenceError)
+            document.getElementById('saveButton').addEventListener('click', saveNote);
+            document.getElementById('summarizeButton').addEventListener('click', summarizeNote);
+            document.getElementById('clearButton').addEventListener('click', clearCanvas);
+        };
+
+        // --- MODAL (ALERT/CONFIRM) LOGIC ---
+        const modalContainer = document.getElementById('modalContainer');
+        const modalTitle = document.getElementById('modalTitle');
+        const modalBody = document.getElementById('modalBody');
+        const modalActions = document.getElementById('modalActions');
+
+        const showModal = (title, body, confirmText = null, onConfirm = null) => {
+            modalTitle.textContent = title;
+            // Handle body content (plain text for simplicity)
+            modalBody.innerHTML = body;
+            
+            // Clear previous actions
+            modalActions.innerHTML = '';
+
+            // Add close/cancel button
+            const closeButton = document.createElement('button');
+            closeButton.className = 'px-4 py-2 bg-gray-200 text-gray-700 rounded-lg hover:bg-gray-300 transition';
+            closeButton.textContent = 'Close';
+            closeButton.onclick = () => { modalContainer.classList.add('hidden'); };
+            modalActions.appendChild(closeButton);
+
+            // Add confirm button if requested
+            if (confirmText && onConfirm) {
+                const confirmButton = document.createElement('button');
+                confirmButton.className = 'px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition ml-3';
+                confirmButton.textContent = confirmText;
+                confirmButton.onclick = () => {
+                    onConfirm();
+                    modalContainer.classList.add('hidden');
+                };
+                modalActions.appendChild(confirmButton);
+            }
+
+            modalContainer.classList.remove('hidden');
+        };
+        
+        // --- GEMINI AI INTEGRATION ---
+        
+        // 1. Vision + Text Summary (Analyzing Canvas Content)
+        const summarizeNote = async () => {
+            showModal('Processing Note', 'Analyzing your note content with Gemini AI. Please wait...');
+            
+            // 1. Capture the canvas as Base64 (PNG)
+            const base64Image = canvas.toDataURL('image/png').split(',')[1];
+            
+            const userPrompt = "Transcribe the content of this note (including both handwriting and typed text) and then provide a concise, single-paragraph summary of the key findings or main ideas.";
+            
+            const apiKey = ""; 
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+            
+            const payload = {
+                contents: [
+                    {
+                        role: "user",
+                        parts: [
+                            { text: userPrompt },
+                            {
+                                inlineData: {
+                                    mimeType: "image/png",
+                                    data: base64Image
+                                }
+                            }
+                        ]
+                    }
+                ],
+                systemInstruction: {
+                    parts: [{ text: "You are an intelligent note-taking assistant. Your goal is to analyze the provided image of a user's notes and extract the most relevant information." }]
+                }
+            };
+            
+            const [text, sources] = await callGeminiAPI(apiUrl, payload);
+
+            if (text) {
+                 showModal('✨ AI Note Summary', `<div class="max-h-96 overflow-y-auto"><p class="text-gray-700 whitespace-pre-wrap">${text}</p></div>`);
+            } else {
+                 showModal('Error', 'Could not generate a summary. The API call may have failed or returned empty content.');
+            }
+        };
+
+        // 2. Text Generation (Draft Expansion)
+        const quickDraft = async (inputContent) => {
+            if (inputContent.length < 5) {
+                showModal('Need More Input', 'Please type a short phrase (more than 5 characters) before using the Draft feature.');
+                return;
+            }
+            
+            showModal('Drafting Content', 'Expanding your idea with Gemini AI. Please wait...');
+            
+            const userQuery = `Expand the following idea into a coherent paragraph or a short bulleted list. The input is: "${inputContent}"`;
+            
+            const apiKey = ""; 
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+            
+            const payload = {
+                contents: [{ parts: [{ text: userQuery }] }],
+                systemInstruction: {
+                    parts: [{ text: "You are a professional writing assistant. Always return the expanded text directly without any introduction or concluding remarks." }]
+                },
+                // Add a basic grounding tool for up-to-date drafting
+                tools: [{ "google_search": {} }],
+            };
+            
+            const [text] = await callGeminiAPI(apiUrl, payload);
+            
+            // Close the processing modal
+            modalContainer.classList.add('hidden'); 
+
+            if (text) {
+                 // Insert the generated text back into the text input box
+                 textInput.value = text;
+                 textInput.focus();
+            } else {
+                 showModal('Error', 'Could not generate a draft. The API call may have failed or returned empty content.');
+            }
+        };
+
+
+        // Generic Gemini API Caller with Exponential Backoff
+        const callGeminiAPI = async (apiUrl, payload, retries = 3) => {
+            for (let i = 0; i < retries; i++) {
+                try {
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (!response.ok) {
+                        throw new Error(`HTTP error! status: ${response.status}`);
+                    }
+
+                    const result = await response.json();
+                    const candidate = result.candidates?.[0];
+
+                    if (candidate && candidate.content?.parts?.[0]?.text) {
+                        const text = candidate.content.parts[0].text;
+                        
+                        let sources = [];
+                        const groundingMetadata = candidate.groundingMetadata;
+                        if (groundingMetadata && groundingMetadata.groundingAttributions) {
+                            sources = groundingMetadata.groundingAttributions
+                                .map(attribution => ({
+                                    uri: attribution.web?.uri,
+                                    title: attribution.web?.title,
+                                }))
+                                .filter(source => source.uri && source.title);
+                        }
+
+                        return [text, sources];
+                    }
+                    throw new Error("Gemini response structure invalid.");
+
+                } catch (error) {
+                    if (i < retries - 1) {
+                        // Exponential backoff wait time
+                        const delay = Math.pow(2, i) * 1000;
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                        // console.warn(`API call failed, retrying in ${delay / 1000}s...`); // Suppress log as per instruction
+                    } else {
+                        console.error("Gemini API call failed after all retries:", error);
+                        return [null, null];
+                    }
+                }
+            }
+            return [null, null]; // Should be unreachable if retries is 1+
+        };
+
+        // --- MAIN ENTRY POINT ---
+        window.onload = function () {
+            // 1. Initialize Canvas and handle resizing
+            resizeCanvas();
+            window.addEventListener('resize', resizeCanvas);
+            
+            // 2. Set up event listeners for drawing and text
+            setupCanvasEvents();
+            
+            // 3. Set up toolbar UI and events
+            setupToolbarEvents();
+            
+            // 4. Initialize Firebase and start listening for notes
+            initFirebase();
+            
+            // 5. Set initial state for tools and paper
+            setTool('pen');
+            setColor('#000000');
+            setPaperColor('white');
+        };
+    </script>
+</head>
+<body class="min-h-screen">
+    <div class="note-container">
+        <!-- Main Paper Sheet -->
+        <div id="paperSheet" class="paper-sheet">
+            <!-- Dotted Grid Overlay -->
+            <div id="gridOverlay" class="grid-overlay"></div>
+            
+            <!-- Main Canvas for Drawing/Inking -->
+            <canvas id="noteCanvas"></canvas>
+            
+            <!-- Hidden Temporary Input for Text Tool -->
+            <textarea id="textInput" placeholder="Type your note here..." class="hidden"></textarea>
+        </div>
+    </div>
+
+    <!-- TOOLBAR -->
+    <div id="toolbar" class="toolbar">
+        
+        <!-- Action Buttons -->
+        <div class="flex flex-wrap justify-center gap-2 border-b md:border-b-0 md:border-r border-gray-200 pb-2 md:pb-0 md:pr-2">
+            <button id="saveButton" class="action-button px-3 py-2 bg-green-500 text-white rounded-full text-sm font-semibold hover:bg-green-600 transition shadow-lg">Save</button>
+            <button id="clearButton" class="action-button px-3 py-2 bg-red-500 text-white rounded-full text-sm font-semibold hover:bg-red-600 transition shadow-lg">Clear</button>
+        </div>
+
+        <!-- Drawing Tools -->
+        <div class="flex flex-wrap justify-center gap-2">
+            <button id="penTool" data-tool="pen" class="tool-button w-10 h-10 bg-gray-100 rounded-full flex items-center justify-center text-xl active border border-gray-300" title="Pen">
+                <span class="text-black">✍️</span>
+            </button>
+            <button id="highlighterTool" data-tool="highlighter" class="tool-button w-10 h-10 bg-gray-100 rounded-full flex items-center justify-center text-xl border border-gray-300" title="Highlighter">
+                <span class="text-yellow-500">🖍️</span>
+            </button>
+            <button id="eraserTool" data-tool="eraser" class="tool-button w-10 h-10 bg-gray-100 rounded-full flex items-center justify-center text-xl border border-gray-300" title="Eraser">
+                <span class="text-gray-600">🧼</span>
+            </button>
+            <button id="textTool" data-tool="text" class="tool-button w-10 h-10 bg-gray-100 rounded-full flex items-center justify-center text-xl border border-gray-300" title="Text Tool">
+                <span class="text-gray-600 font-bold">T</span>
+            </button>
+        </div>
+
+        <!-- Color Palette -->
+        <div class="flex flex-wrap justify-center gap-2 border-t md:border-t-0 md:border-l border-gray-200 pt-2 md:pt-0 md:pl-2">
+             <!-- Current Color Indicator -->
+            <div id="currentColor" class="w-10 h-10 rounded-full shadow-inner border-2 border-white" data-hex="#000000" style="background-color: black;"></div>
+            
+            <button data-color="#000000" class="tool-button w-10 h-10 bg-black rounded-full shadow-md hover:scale-110" title="Black"></button>
+            <button data-color="#ff0000" class="tool-button w-10 h-10 bg-red-500 rounded-full shadow-md hover:scale-110" title="Red"></button>
+            <button data-color="#0000ff" class="tool-button w-10 h-10 bg-blue-500 rounded-full shadow-md hover:scale-110" title="Blue"></button>
+            <button data-color="#059669" class="tool-button w-10 h-10 bg-emerald-600 rounded-full shadow-md hover:scale-110" title="Green"></button>
+        </div>
+        
+        <!-- Gemini AI Tools -->
+        <div class="flex flex-wrap justify-center gap-2 border-t md:border-t-0 md:border-l border-gray-200 pt-2 md:pt-0 md:pl-2">
+            <button id="summarizeButton" class="tool-button action-button px-3 py-2 bg-purple-500 text-white rounded-full text-sm font-semibold hover:bg-purple-600 transition shadow-lg" title="Summarize entire note">
+                ✨ Summary
+            </button>
+            <button id="draftButton" class="tool-button action-button px-3 py-2 bg-indigo-500 text-white rounded-full text-sm font-semibold hover:bg-indigo-600 transition shadow-lg" title="Expand typed text">
+                ✨ Draft
+            </button>
+        </div>
+
+        <!-- Paper Color Selector -->
+        <div class="flex flex-wrap justify-center gap-2 border-t md:border-t-0 md:border-l border-gray-200 pt-2 md:pt-0 md:pl-2">
+            <button id="whitePaper" data-paper="white" class="paper-button w-8 h-8 rounded-full shadow-md bg-white border border-gray-300 ring-4 ring-blue-500 ring-offset-2 transition" title="White Paper"></button>
+            <button id="rosePaper" data-paper="rose" class="paper-button w-8 h-8 rounded-full shadow-md" style="background-color: #fff0f3;" title="Soft Rose Paper"></button>
+            <button id="skybluePaper" data-paper="skyblue" class="paper-button w-8 h-8 rounded-full shadow-md" style="background-color: #f0f3ff;" title="Sky Blue Paper"></button>
+            <button id="mellowyellowPaper" data-paper="mellowyellow" class="paper-button w-8 h-8 rounded-full shadow-md" style="background-color: #fffff0;" title="Mellow Yellow Paper"></button>
+        </div>
+    </div>
+
+    <!-- MODAL CONTAINER (Custom Alert/Confirm) -->
+    <div id="modalContainer" class="modal hidden">
+        <div class="modal-content w-full md:w-1/3">
+            <h3 id="modalTitle" class="text-xl font-bold mb-4 text-gray-900"></h3>
+            <div id="modalBody" class="mb-6 text-gray-600"></div>
+            <div id="modalActions" class="flex justify-end">
+                <!-- Actions will be inserted here -->
+            </div>
+        </div>
+    </div>
+</body>
+</html>
